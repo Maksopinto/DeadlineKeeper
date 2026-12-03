@@ -1,0 +1,5 @@
+aiogram>=3.13
+asyncpg>=0.29
+python-dotenv>=1.0
+anthropic>=0.40
+tzdata
