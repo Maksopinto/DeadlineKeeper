@@ -1,0 +1,15 @@
+services:
+  db:
+    image: postgres:16
+    container_name: dk-postgres
+    environment:
+      POSTGRES_USER: dk
+      POSTGRES_PASSWORD: dk_local_pass
+      POSTGRES_DB: deadline_keeper
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - dk_data:/var/lib/postgresql/data
+
+volumes:
+  dk_data:
