@@ -165,14 +165,17 @@ async def get_my_checks(user_id: int, manager_id: int):
     )
 
 
-async def set_due_date(user_id: int, type_id: int, due_date):
-    """Записує дату терміну. Якщо запис уже є — оновлює (ON CONFLICT ... DO UPDATE)."""
+async def set_due_date(user_id: int, type_id: int, due_date, last_date=None):
+    """Записує дату терміну (і, якщо відома, дату останнього проходження).
+    Якщо запис уже є — оновлює (ON CONFLICT ... DO UPDATE)."""
     await pool.execute(
-        """INSERT INTO checks (user_id, type_id, due_date)
-           VALUES ($1, $2, $3)
+        """INSERT INTO checks (user_id, type_id, due_date, last_date)
+           VALUES ($1, $2, $3, $4)
            ON CONFLICT (user_id, type_id)
-           DO UPDATE SET due_date = EXCLUDED.due_date, status = 'active'""",
-        user_id, type_id, due_date,
+           DO UPDATE SET due_date = EXCLUDED.due_date,
+                         last_date = COALESCE(EXCLUDED.last_date, checks.last_date),
+                         status = 'active'""",
+        user_id, type_id, due_date, last_date,
     )
 
 

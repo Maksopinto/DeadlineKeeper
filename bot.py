@@ -16,6 +16,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 from dotenv import load_dotenv
 
+import ai
 import db
 
 load_dotenv()
@@ -34,6 +35,10 @@ KYIV = ZoneInfo("Europe/Kyiv")
 REMIND_DAYS = (30, 7, 1)      # за скільки днів нагадувати
 REMIND_HOUR = 9               # не раніше 9:00 за Києвом
 CHECK_EVERY_SEC = 600         # планувальник прокидається раз на 10 хвилин
+AI_ENABLED = bool(os.environ.get("ANTHROPIC_API_KEY"))
+PHOTO_LIMIT_PER_DAY = 10      # захист бюджету API: не більше N фото на людину за день
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_photo_count: dict[tuple[int, date], int] = {}
 
 share_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📱 Поділитися номером", request_contact=True)]],
@@ -73,6 +78,10 @@ class RenameType(StatesGroup):
 
 class SetDate(StatesGroup):
     due_date = State()
+
+
+class PhotoConfirm(StatesGroup):
+    waiting = State()       # ШІ розпізнав довідку, чекаємо «Зберегти» від працівника
 
 
 # ---------- перевірки введення ----------
@@ -572,7 +581,8 @@ async def show_my_checks(message: Message, user):
         [InlineKeyboardButton(text=f"📅 Вказати дату: {c['name']}", callback_data=f"setdate:{c['type_id']}")]
         for c in checks
     ])
-    await message.answer("Ваші терміни:\n\n" + "\n".join(lines), reply_markup=kb)
+    hint = "\n\n📸 Або просто надішліть фото довідки — я сам знайду дати." if AI_ENABLED else ""
+    await message.answer("Ваші терміни:\n\n" + "\n".join(lines) + hint, reply_markup=kb)
 
 
 @dp.message(F.text == BTN_MY_CHECKS)
@@ -596,7 +606,7 @@ async def set_date_start(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Цього виду вже немає", show_alert=True)
         return
     await state.set_state(SetDate.due_date)
-    await state.update_data(type_id=type_id, type_name=check["name"])
+    await state.set_data({"type_id": type_id, "type_name": check["name"]})   # чистимо старі дані
     await callback.message.answer(f"До якої дати треба пройти «{check['name']}»?\n"
                                   f"Формат: ДД.ММ.РРРР, наприклад 15.01.2027 (або /cancel)")
     await callback.answer()
@@ -616,10 +626,153 @@ async def set_date_save(message: Message, state: FSMContext):
         await message.answer("Занадто далека дата, перевірте рік:")
         return
     data = await state.get_data()
-    await db.set_due_date(user["id"], data["type_id"], due)
+    last = date.fromisoformat(data["last_date"]) if data.get("last_date") else None
+    await db.set_due_date(user["id"], data["type_id"], due, last)
     await state.clear()
     await message.answer(f"✅ «{data['type_name']}»: {status_line(due)}", reply_markup=employee_kb)
     await show_my_checks(message, user)
+
+
+# ==================== фото довідки → ШІ (працівник) ====================
+def photo_allowed(user_id: int) -> bool:
+    """Простий ліміт у пам'яті: не більше PHOTO_LIMIT_PER_DAY фото на людину за день."""
+    key = (user_id, today())
+    _photo_count[key] = _photo_count.get(key, 0) + 1
+    return _photo_count[key] <= PHOTO_LIMIT_PER_DAY
+
+
+@dp.message(F.photo | (F.document & F.document.mime_type.startswith("image/")))
+async def got_photo(message: Message, state: FSMContext):
+    user = await get_employee_user(message.from_user.id)
+    if not user:
+        return
+    if not AI_ENABLED:
+        await message.answer("Розпізнавання фото вимкнене. Вкажіть дату кнопкою в «📋 Мої терміни».")
+        return
+    if not photo_allowed(user["id"]):
+        await message.answer("Ліміт фото на сьогодні вичерпано. Вкажіть дату вручну в «📋 Мої терміни».")
+        return
+    checks = await db.get_my_checks(user["id"], user["manager_id"])
+    if not checks:
+        await message.answer("Ваш керівник ще не додав видів перевірок.")
+        return
+
+    # беремо найбільшу версію фото (або файл-зображення)
+    if message.photo:
+        file_id, media_type, size = message.photo[-1].file_id, "image/jpeg", message.photo[-1].file_size
+    else:
+        file_id, media_type, size = message.document.file_id, message.document.mime_type, message.document.file_size
+    if media_type not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+        await message.answer("Цей формат не підтримується. Надішліть фото (JPG або PNG).")
+        return
+    if size and size > MAX_IMAGE_BYTES:
+        await message.answer("Файл завеликий (до 5 МБ). Надішліть фото меншого розміру.")
+        return
+
+    wait = await message.answer("🔍 Читаю документ…")
+    try:
+        buf = await message.bot.download(file_id)
+        types = [{"type_id": c["type_id"], "name": c["name"]} for c in checks]
+        res = await ai.read_certificate(buf.read(), media_type, types, today())
+    except Exception:
+        logging.exception("Помилка розпізнавання")
+        await wait.edit_text("Не вдалося прочитати документ. Спробуйте ще раз або вкажіть дату вручну.")
+        return
+
+    if not res["is_document"]:
+        await wait.edit_text("Не схоже на довідку чи посвідчення. Надішліть чіткіше фото документа.")
+        return
+    names = {c["type_id"]: c["name"] for c in checks}
+    passed = res["passed_date"].strftime("%d.%m.%Y") if res["passed_date"] else "не знайдено"
+    info = f"📄 {res['note']}\nПройдено: {passed}" if res["note"] else f"Пройдено: {passed}"
+
+    # вид не визначено → просимо вибрати кнопкою
+    if res["type_id"] is None:
+        await state.set_state(PhotoConfirm.waiting)
+        await state.update_data(passed=res["passed_date"] and res["passed_date"].isoformat(),
+                                next=res["next_date"] and res["next_date"].isoformat())
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=c["name"], callback_data=f"phtype:{c['type_id']}")] for c in checks
+        ] + [[InlineKeyboardButton(text="❌ Скасувати", callback_data="ph_cancel")]])
+        await wait.edit_text(f"{info}\n\nДо якого виду перевірки це стосується?", reply_markup=kb)
+        return
+
+    await ask_photo_confirm(wait, state, res["type_id"], names[res["type_id"]],
+                            res["passed_date"], res["next_date"], info)
+
+
+async def ask_photo_confirm(msg: Message, state: FSMContext, type_id: int, type_name: str,
+                            passed: date | None, nxt: date | None, info: str):
+    """Показує, що розпізнано, і просить підтвердити. Без підтвердження нічого не зберігаємо."""
+    await state.set_state(PhotoConfirm.waiting)
+    await state.update_data(type_id=type_id, type_name=type_name,
+                            passed=passed and passed.isoformat(), next=nxt and nxt.isoformat())
+    if nxt:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Зберегти", callback_data="ph_save")],
+            [InlineKeyboardButton(text="📅 Вказати іншу дату", callback_data="ph_manual"),
+             InlineKeyboardButton(text="❌ Скасувати", callback_data="ph_cancel")],
+        ])
+        await msg.edit_text(f"{info}\n\n{type_name}: наступний термін {status_line(nxt)}\n\nЗберегти?",
+                            reply_markup=kb)
+    else:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📅 Ввести дату", callback_data="ph_manual"),
+             InlineKeyboardButton(text="❌ Скасувати", callback_data="ph_cancel")],
+        ])
+        await msg.edit_text(f"{info}\n\n{type_name}: дату наступної перевірки на документі не знайшов.",
+                            reply_markup=kb)
+
+
+@dp.callback_query(PhotoConfirm.waiting, F.data.startswith("phtype:"))
+async def photo_pick_type(callback: CallbackQuery, state: FSMContext):
+    user = await get_employee_user(callback.from_user.id)
+    if not user:
+        await callback.answer()
+        return
+    type_id = int(callback.data.split(":")[1])
+    names = {c["type_id"]: c["name"] for c in await db.get_my_checks(user["id"], user["manager_id"])}
+    if type_id not in names:
+        await callback.answer("Цього виду вже немає", show_alert=True)
+        return
+    data = await state.get_data()
+    passed = date.fromisoformat(data["passed"]) if data.get("passed") else None
+    nxt = date.fromisoformat(data["next"]) if data.get("next") else None
+    info = f"Пройдено: {passed.strftime('%d.%m.%Y') if passed else 'не знайдено'}"
+    await ask_photo_confirm(callback.message, state, type_id, names[type_id], passed, nxt, info)
+    await callback.answer()
+
+
+@dp.callback_query(PhotoConfirm.waiting, F.data == "ph_save")
+async def photo_save(callback: CallbackQuery, state: FSMContext):
+    user = await get_employee_user(callback.from_user.id)
+    data = await state.get_data()
+    if not user or not data.get("next"):
+        await callback.answer()
+        return
+    nxt = date.fromisoformat(data["next"])
+    passed = date.fromisoformat(data["passed"]) if data.get("passed") else None
+    await db.set_due_date(user["id"], data["type_id"], nxt, passed)
+    await state.clear()
+    await callback.message.edit_text(f"✅ Збережено. «{data['type_name']}»: {status_line(nxt)}")
+    await callback.answer()
+
+
+@dp.callback_query(PhotoConfirm.waiting, F.data == "ph_manual")
+async def photo_manual(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.set_state(SetDate.due_date)
+    await state.update_data(type_id=data["type_id"], type_name=data["type_name"], last_date=data.get("passed"))
+    await callback.message.edit_text(f"До якої дати треба пройти «{data['type_name']}» наступного разу?\n"
+                                     f"Формат: ДД.ММ.РРРР (або /cancel)")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "ph_cancel")
+async def photo_cancel(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("Скасовано, нічого не збережено.")
+    await callback.answer()
 
 
 # ==================== нагадування ====================
