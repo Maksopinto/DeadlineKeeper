@@ -180,11 +180,78 @@ async def get_overview(manager_id: int):
     """Кожен працівник × кожен вид перевірки керівника + дата (або NULL).
     CROSS JOIN дає всі пари «людина — вид», LEFT JOIN додає дату, якщо вона є."""
     return await pool.fetch(
-        """SELECT u.full_name, t.name, c.due_date
+        """SELECT u.full_name, t.name, c.due_date,
+                  -- останнє нагадування по цьому терміну: чи натиснув працівник «Ознайомлений»
+                  (SELECT r.acknowledged_at IS NOT NULL
+                   FROM reminders r
+                   WHERE r.check_id = c.id AND r.due_date = c.due_date
+                   ORDER BY r.sent_at DESC LIMIT 1) AS ack
            FROM users u
            CROSS JOIN check_types t
            LEFT JOIN checks c ON c.user_id = u.id AND c.type_id = t.id
            WHERE u.manager_id = $1 AND t.manager_id = $1
            ORDER BY u.full_name, t.name""",
         manager_id,
+    )
+
+
+# ---------- нагадування ----------
+async def get_upcoming_checks(until_date, manager_id: int | None = None):
+    """Усі терміни, що настають до until_date (і прострочені), разом з людьми й Telegram ID.
+    manager_id — щоб ручна перевірка /remind чіпала лише команду цього керівника."""
+    return await pool.fetch(
+        """SELECT c.id AS check_id, c.due_date, c.type_id, t.name AS type_name,
+                  u.full_name, u.telegram_id AS emp_tg, m.telegram_id AS mgr_tg
+           FROM checks c
+           JOIN users u       ON u.id = c.user_id
+           JOIN users m       ON m.id = u.manager_id
+           JOIN check_types t ON t.id = c.type_id
+           WHERE c.due_date <= $1 AND ($2::int IS NULL OR m.id = $2)""",
+        until_date, manager_id,
+    )
+
+
+async def reminder_exists(check_id: int, days_before: int, due_date) -> bool:
+    """Чи вже надсилали нагадування цього рівня (30/7/1) саме для цієї дати."""
+    return await pool.fetchval(
+        """SELECT EXISTS (SELECT 1 FROM reminders
+                          WHERE check_id = $1 AND days_before = $2 AND due_date = $3)""",
+        check_id, days_before, due_date,
+    )
+
+
+async def overdue_sent_recently(check_id: int, due_date, days: int = 7) -> bool:
+    """Чи було нагадування про прострочення за останні N днів (повторюємо раз на тиждень)."""
+    return await pool.fetchval(
+        """SELECT EXISTS (SELECT 1 FROM reminders
+                          WHERE check_id = $1 AND days_before = -1 AND due_date = $2
+                            AND sent_at > now() - make_interval(days => $3))""",
+        check_id, due_date, days,
+    )
+
+
+async def add_reminder(check_id: int, days_before: int, due_date) -> int:
+    """Записує факт нагадування (days_before = -1 — прострочення). Повертає id для кнопки."""
+    return await pool.fetchval(
+        "INSERT INTO reminders (check_id, days_before, due_date) VALUES ($1, $2, $3) RETURNING id",
+        check_id, days_before, due_date,
+    )
+
+
+async def mark_overdue(check_id: int):
+    await pool.execute("UPDATE checks SET status = 'overdue' WHERE id = $1 AND status <> 'overdue'", check_id)
+
+
+async def acknowledge(reminder_id: int, user_id: int):
+    """Працівник натиснув «Ознайомлений». Спрацює лише для його власного нагадування.
+    Повертає дані для повідомлення керівнику або None."""
+    return await pool.fetchrow(
+        """UPDATE reminders r SET acknowledged_at = COALESCE(r.acknowledged_at, now())
+           FROM checks c
+           JOIN users u       ON u.id = c.user_id
+           JOIN users m       ON m.id = u.manager_id
+           JOIN check_types t ON t.id = c.type_id
+           WHERE r.id = $1 AND r.check_id = c.id AND c.user_id = $2
+           RETURNING u.full_name, t.name AS type_name, c.type_id, m.telegram_id AS mgr_tg, c.due_date""",
+        reminder_id, user_id,
     )

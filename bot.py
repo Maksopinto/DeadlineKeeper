@@ -2,11 +2,13 @@
 import asyncio
 import os
 import re
-from datetime import date, datetime
+import logging
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -29,6 +31,9 @@ BTN_TYPES = "📋 Види перевірок"
 BTN_MY_CHECKS = "📋 Мої терміни"
 
 KYIV = ZoneInfo("Europe/Kyiv")
+REMIND_DAYS = (30, 7, 1)      # за скільки днів нагадувати
+REMIND_HOUR = 9               # не раніше 9:00 за Києвом
+CHECK_EVERY_SEC = 600         # планувальник прокидається раз на 10 хвилин
 
 share_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📱 Поділитися номером", request_contact=True)]],
@@ -549,7 +554,9 @@ async def overview(message: Message):
     # групуємо рядки по людях: {ПІБ: [рядки]}
     by_person: dict[str, list[str]] = {}
     for r in rows:
-        by_person.setdefault(r["full_name"], []).append(f"   {r['name']}: {status_line(r['due_date'])}")
+        ack = {True: " · ✅ ознайомлений", False: " · ⏳ не підтвердив"}.get(r["ack"], "")
+        by_person.setdefault(r["full_name"], []).append(
+            f"   {r['name']}: {status_line(r['due_date'])}{ack}")
     parts = [f"👤 {name}\n" + "\n".join(lines) for name, lines in by_person.items()]
     await message.answer("Терміни ваших працівників:\n\n" + "\n\n".join(parts))
 
@@ -615,10 +622,112 @@ async def set_date_save(message: Message, state: FSMContext):
     await show_my_checks(message, user)
 
 
+# ==================== нагадування ====================
+def pick_level(days_left: int) -> int | None:
+    """Який рівень нагадування зараз актуальний: найменший з 30/7/1, до якого вже «дійшли».
+    Приклад: лишилось 5 днів → 7 (30-денне вже неактуальне). Лишилось 20 → 30. Лишилось 40 → None."""
+    levels = [d for d in REMIND_DAYS if days_left <= d]
+    return min(levels) if levels else None
+
+
+def reminder_kb(reminder_id: int, type_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Ознайомлений", callback_data=f"ack:{reminder_id}"),
+        InlineKeyboardButton(text="📅 Пройшов — нова дата", callback_data=f"setdate:{type_id}"),
+    ]])
+
+
+async def safe_send(bot: Bot, chat_id: int | None, text: str, **kw) -> bool:
+    """Надсилає повідомлення; якщо людина ще не зареєструвалась або заблокувала бота — не падаємо."""
+    if not chat_id:
+        return False
+    try:
+        await bot.send_message(chat_id, text, **kw)
+        return True
+    except TelegramAPIError as ex:
+        logging.warning("Не вдалося надіслати %s: %s", chat_id, ex)
+        return False
+
+
+async def run_reminders(bot: Bot, manager_id: int | None = None) -> int:
+    """Один прохід: перевіряє всі терміни й надсилає те, що треба. Повертає кількість нагадувань.
+    Повторно не надішле: кожне нагадування записується в reminders, і ми перевіряємо, чи воно вже було."""
+    t = today()
+    sent = 0
+    for c in await db.get_upcoming_checks(t + timedelta(days=max(REMIND_DAYS)), manager_id):
+        days_left = (c["due_date"] - t).days
+        if days_left < 0:
+            await db.mark_overdue(c["check_id"])
+            if await db.overdue_sent_recently(c["check_id"], c["due_date"]):
+                continue
+            level, title = -1, "🔴 Термін минув!"
+        else:
+            level = pick_level(days_left)
+            if level is None or await db.reminder_exists(c["check_id"], level, c["due_date"]):
+                continue
+            title = "⏰ Нагадування"
+        # спершу записуємо в базу (отримуємо id для кнопки), потім надсилаємо
+        rid = await db.add_reminder(c["check_id"], level, c["due_date"])
+        line = f"{c['type_name']}: {status_line(c['due_date'])}"
+        await safe_send(bot, c["emp_tg"], f"{title}\n\n{line}",
+                        reply_markup=reminder_kb(rid, c["type_id"]))
+        note = "" if c["emp_tg"] else "\n⚠️ Працівник ще не зареєстрований у боті — нагадування не отримав."
+        await safe_send(bot, c["mgr_tg"], f"{title}\n\n👤 {c['full_name']}\n{line}{note}")
+        sent += 1
+    return sent
+
+
+async def reminder_loop(bot: Bot):
+    """Фоновий планувальник: раз на 10 хвилин; після 9:00 за Києвом робить прохід.
+    Якщо бот був вимкнений о 9:00 — надішле, щойно запуститься (нічого не губиться)."""
+    while True:
+        try:
+            if datetime.now(KYIV).hour >= REMIND_HOUR:
+                n = await run_reminders(bot)
+                if n:
+                    logging.info("Надіслано нагадувань: %s", n)
+        except Exception:
+            logging.exception("Помилка в планувальнику нагадувань")
+        await asyncio.sleep(CHECK_EVERY_SEC)
+
+
+@dp.callback_query(F.data.startswith("ack:"))
+async def acknowledge(callback: CallbackQuery):
+    user = await get_employee_user(callback.from_user.id)
+    if not user:
+        await callback.answer()
+        return
+    row = await db.acknowledge(int(callback.data.split(":")[1]), user["id"])
+    if not row:
+        await callback.answer("Нагадування не знайдено", show_alert=True)
+        return
+    # прибираємо кнопку «Ознайомлений», лишаємо «Пройшов — нова дата»
+    await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="📅 Пройшов — нова дата", callback_data=f"setdate:{row['type_id']}")
+    ]]))
+    await callback.message.answer("✅ Дякую, позначено, що ви ознайомились.")
+    await safe_send(callback.bot, row["mgr_tg"],
+                    f"✅ {row['full_name']} ознайомився з нагадуванням: {row['type_name']} "
+                    f"(до {row['due_date'].strftime('%d.%m.%Y')})")
+    await callback.answer()
+
+
+@dp.message(Command("remind"))
+async def remind_now(message: Message):
+    """Ручний запуск перевірки для своєї команди — для тестів і демо, не чекаючи 9:00."""
+    manager = await get_manager(message.from_user.id)
+    if not manager:
+        return
+    n = await run_reminders(message.bot, manager["id"])
+    await message.answer(f"Перевірку виконано. Нових нагадувань: {n}")
+
+
 # ==================== запуск ====================
 async def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     await db.connect(os.environ["DATABASE_URL"])
     bot = Bot(os.environ["BOT_TOKEN"])
+    asyncio.create_task(reminder_loop(bot))      # планувальник працює паралельно з ботом
     print("Бот запущено")
     await dp.start_polling(bot)
 
