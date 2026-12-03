@@ -2,6 +2,8 @@
 import asyncio
 import os
 import re
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiogram import Bot, Dispatcher, F
@@ -22,15 +24,24 @@ BTN_EMPLOYEES = "👥 Мої працівники"
 BTN_ADD = "➕ Додати працівника"
 BTN_EDIT = "✏️ Редагувати працівника"
 BTN_DELETE = "🗑 Видалити працівника"
+BTN_OVERVIEW = "📅 Терміни"
+BTN_TYPES = "📋 Види перевірок"
+BTN_MY_CHECKS = "📋 Мої терміни"
+
+KYIV = ZoneInfo("Europe/Kyiv")
 
 share_kb = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="📱 Поділитися номером", request_contact=True)]],
     resize_keyboard=True, one_time_keyboard=True,
 )
 manager_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=BTN_EMPLOYEES)],
+    keyboard=[[KeyboardButton(text=BTN_EMPLOYEES), KeyboardButton(text=BTN_OVERVIEW)],
               [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_EDIT)],
-              [KeyboardButton(text=BTN_DELETE)]],
+              [KeyboardButton(text=BTN_DELETE), KeyboardButton(text=BTN_TYPES)]],
+    resize_keyboard=True,
+)
+employee_kb = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text=BTN_MY_CHECKS)]],
     resize_keyboard=True,
 )
 
@@ -46,6 +57,19 @@ class EditEmployee(StatesGroup):
     value = State()
 
 
+# ---------- кроки: новий вид перевірки / дата терміну ----------
+class AddType(StatesGroup):
+    name = State()
+
+
+class RenameType(StatesGroup):
+    name = State()
+
+
+class SetDate(StatesGroup):
+    due_date = State()
+
+
 # ---------- перевірки введення ----------
 NAME_RE = re.compile(r"^[A-Za-zА-Яа-яІіЇїЄєҐґ'’\- ]+$")
 UA_MOBILE_CODES = {"39", "50", "63", "66", "67", "68", "73",
@@ -58,6 +82,12 @@ def valid_name(text: str) -> bool:
     return bool(NAME_RE.match(text)) and len(words) >= 2 and all(len(w) >= 2 for w in words)
 
 
+def valid_type_name(name: str) -> bool:
+    """Назва виду: 2–60 символів і хоча б дві літери (щоб не пройшов номер телефону)."""
+    letters = re.findall(r"[A-Za-zА-Яа-яІіЇїЄєҐґ]", name)
+    return 2 <= len(name) <= 60 and len(letters) >= 2
+
+
 def normalize_phone(text: str) -> str | None:
     """Повертає номер у форматі 380XXXXXXXXX або None, якщо це не український мобільний."""
     digits = re.sub(r"\D", "", text)
@@ -66,6 +96,38 @@ def normalize_phone(text: str) -> str | None:
     if len(digits) == 12 and digits.startswith("380") and digits[3:5] in UA_MOBILE_CODES:
         return digits
     return None
+
+
+# ---------- дати ----------
+def today() -> date:
+    """Сьогоднішня дата за Києвом (на VPS годинник буде в UTC, тому явно вказуємо пояс)."""
+    return datetime.now(KYIV).date()
+
+
+def parse_date(text: str) -> date | None:
+    """Приймає 15.01.2027 (також 15/01/2027, 15-01-2027). Повертає дату або None."""
+    text = re.sub(r"[/\-]", ".", text.strip())
+    try:
+        return datetime.strptime(text, "%d.%m.%Y").date()
+    except ValueError:
+        return None
+
+
+def status_line(due: date | None) -> str:
+    """Іконка й підпис для терміну: скільки днів лишилось або на скільки прострочено."""
+    if due is None:
+        return "⚪ дату не вказано"
+    days = (due - today()).days
+    d = due.strftime("%d.%m.%Y")
+    if days < 0:
+        return f"🔴 {d} — прострочено на {-days} дн."
+    if days == 0:
+        return f"🔴 {d} — сьогодні!"
+    if days <= 7:
+        return f"🟠 {d} — через {days} дн."
+    if days <= 30:
+        return f"🟡 {d} — через {days} дн."
+    return f"🟢 {d} — через {days} дн."
 
 
 # ---------- права доступу ----------
@@ -78,6 +140,14 @@ async def get_manager(telegram_id: int):
     return None
 
 
+async def get_employee_user(telegram_id: int):
+    """Повертає працівника за Telegram ID або None."""
+    user = await db.get_user_by_telegram(telegram_id)
+    if user and user["role"] == "employee":
+        return user
+    return None
+
+
 async def greet(message: Message, user):
     if user["role"] == "manager":
         await message.answer(f"Вітаю, {user['full_name']}! Ви увійшли як керівник.",
@@ -85,7 +155,7 @@ async def greet(message: Message, user):
     else:
         manager = await db.get_manager_name(user["manager_id"])
         await message.answer(f"Вітаю, {user['full_name']}! Ваш керівник: {manager}.",
-                             reply_markup=ReplyKeyboardRemove())
+                             reply_markup=employee_kb)
 
 
 # ==================== реєстрація ====================
@@ -119,7 +189,9 @@ async def got_contact(message: Message):
 @dp.message(Command("cancel"), StateFilter("*"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Скасовано.", reply_markup=manager_kb)
+    user = await db.get_user_by_telegram(message.from_user.id)
+    kb = manager_kb if user and user["role"] == "manager" else employee_kb
+    await message.answer("Скасовано.", reply_markup=kb)
 
 
 # ==================== список працівників ====================
@@ -327,6 +399,220 @@ async def delete_confirm(callback: CallbackQuery):
     text = f"✅ {name} видалено." if name else "Цього працівника вже немає у вашому списку."
     await callback.message.edit_text(text)
     await callback.answer()
+
+
+# ==================== види перевірок (керівник) ====================
+@dp.message(F.text == BTN_TYPES)
+async def types_list(message: Message):
+    manager = await get_manager(message.from_user.id)
+    if not manager:
+        return
+    types = await db.get_types(manager["id"])
+    text = ("Види перевірок:\n\n" + "\n".join(f"• {t['name']}" for t in types)
+            if types else "Видів перевірок ще немає.")
+    rows = [[InlineKeyboardButton(text="➕ Додати вид", callback_data="type_add")]]
+    if types:
+        rows.append([InlineKeyboardButton(text="✏️ Перейменувати", callback_data="type_ren_pick"),
+                     InlineKeyboardButton(text="🗑 Видалити", callback_data="type_del_pick")])
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+def types_kb(types, prefix: str) -> InlineKeyboardMarkup:
+    """Кнопка для кожного виду; у callback_data — дія та id виду."""
+    rows = [[InlineKeyboardButton(text=t["name"], callback_data=f"{prefix}:{t['id']}")] for t in types]
+    rows.append([InlineKeyboardButton(text="↩️ Скасувати", callback_data="pick_cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.in_({"type_ren_pick", "type_del_pick"}))
+async def type_pick(callback: CallbackQuery):
+    manager = await get_manager(callback.from_user.id)
+    if not manager:
+        await callback.answer()
+        return
+    types = await db.get_types(manager["id"])
+    if callback.data == "type_ren_pick":
+        await callback.message.edit_text("Який вид перейменувати?", reply_markup=types_kb(types, "tren"))
+    else:
+        await callback.message.edit_text("Який вид видалити?", reply_markup=types_kb(types, "tdel"))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tren:"))
+async def type_rename_start(callback: CallbackQuery, state: FSMContext):
+    manager = await get_manager(callback.from_user.id)
+    if not manager:
+        await callback.answer()
+        return
+    t = await db.get_type(int(callback.data.split(":")[1]), manager["id"])
+    if not t:
+        await callback.message.edit_text("Цього виду вже немає.")
+        await callback.answer()
+        return
+    await state.set_state(RenameType.name)
+    await state.update_data(type_id=t["id"])
+    await callback.message.edit_text(f"Нова назва для «{t['name']}» (або /cancel):")
+    await callback.answer()
+
+
+@dp.message(RenameType.name, F.text)
+async def type_rename_save(message: Message, state: FSMContext):
+    manager = await get_manager(message.from_user.id)
+    if not manager:
+        await state.clear()
+        return
+    name = " ".join(message.text.split())
+    data = await state.get_data()
+    if not valid_type_name(name):
+        await message.answer("Назва має бути від 2 до 60 символів і містити літери:")
+        return
+    if await db.type_exists(manager["id"], name, exclude_id=data["type_id"]):
+        await message.answer("Такий вид уже є. Введіть іншу назву або /cancel:")
+        return
+    ok = await db.rename_type(data["type_id"], manager["id"], name)
+    await state.clear()
+    await message.answer(f"✅ Перейменовано: «{name}»" if ok else "Цього виду вже немає.",
+                         reply_markup=manager_kb)
+
+
+@dp.callback_query(F.data.startswith("tdel:"))
+async def type_delete_ask(callback: CallbackQuery):
+    manager = await get_manager(callback.from_user.id)
+    if not manager:
+        await callback.answer()
+        return
+    t = await db.get_type(int(callback.data.split(":")[1]), manager["id"])
+    if not t:
+        await callback.message.edit_text("Цього виду вже немає.")
+        await callback.answer()
+        return
+    n = await db.count_type_dates(t["id"])
+    warn = f"\nРазом з ним зникнуть дати працівників: {n} шт." if n else ""
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Так, видалити", callback_data=f"tdelok:{t['id']}"),
+        InlineKeyboardButton(text="↩️ Ні", callback_data="pick_cancel"),
+    ]])
+    await callback.message.edit_text(f"Видалити вид «{t['name']}»?{warn}", reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tdelok:"))
+async def type_delete_confirm(callback: CallbackQuery):
+    manager = await get_manager(callback.from_user.id)
+    if not manager:
+        await callback.answer()
+        return
+    name = await db.delete_type(int(callback.data.split(":")[1]), manager["id"])
+    await callback.message.edit_text(f"✅ Вид «{name}» видалено." if name else "Цього виду вже немає.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "type_add")
+async def type_add_start(callback: CallbackQuery, state: FSMContext):
+    if not await get_manager(callback.from_user.id):
+        await callback.answer()
+        return
+    await state.set_state(AddType.name)
+    await callback.message.answer("Назва нового виду, наприклад «Пожежна безпека» (або /cancel):")
+    await callback.answer()
+
+
+@dp.message(AddType.name, F.text)
+async def type_add_save(message: Message, state: FSMContext):
+    manager = await get_manager(message.from_user.id)
+    if not manager:
+        await state.clear()
+        return
+    name = " ".join(message.text.split())
+    if not valid_type_name(name):
+        await message.answer("Назва має бути від 2 до 60 символів і містити літери:")
+        return
+    if await db.type_exists(manager["id"], name):
+        await message.answer("Такий вид уже є. Введіть іншу назву або /cancel:")
+        return
+    await db.add_type(manager["id"], name)
+    await state.clear()
+    await message.answer(f"✅ Вид «{name}» додано. Працівники побачать його в «Мої терміни».",
+                         reply_markup=manager_kb)
+
+
+# ==================== загальна картина термінів (керівник) ====================
+@dp.message(F.text == BTN_OVERVIEW)
+async def overview(message: Message):
+    manager = await get_manager(message.from_user.id)
+    if not manager:
+        return
+    rows = await db.get_overview(manager["id"])
+    if not rows:
+        await message.answer("Немає даних: додайте працівників і види перевірок.")
+        return
+    # групуємо рядки по людях: {ПІБ: [рядки]}
+    by_person: dict[str, list[str]] = {}
+    for r in rows:
+        by_person.setdefault(r["full_name"], []).append(f"   {r['name']}: {status_line(r['due_date'])}")
+    parts = [f"👤 {name}\n" + "\n".join(lines) for name, lines in by_person.items()]
+    await message.answer("Терміни ваших працівників:\n\n" + "\n\n".join(parts))
+
+
+# ==================== мої терміни (працівник) ====================
+async def show_my_checks(message: Message, user):
+    checks = await db.get_my_checks(user["id"], user["manager_id"])
+    if not checks:
+        await message.answer("Ваш керівник ще не додав видів перевірок.")
+        return
+    lines = [f"{c['name']}: {status_line(c['due_date'])}" for c in checks]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"📅 Вказати дату: {c['name']}", callback_data=f"setdate:{c['type_id']}")]
+        for c in checks
+    ])
+    await message.answer("Ваші терміни:\n\n" + "\n".join(lines), reply_markup=kb)
+
+
+@dp.message(F.text == BTN_MY_CHECKS)
+async def my_checks(message: Message):
+    user = await get_employee_user(message.from_user.id)
+    if user:
+        await show_my_checks(message, user)
+
+
+@dp.callback_query(F.data.startswith("setdate:"))
+async def set_date_start(callback: CallbackQuery, state: FSMContext):
+    user = await get_employee_user(callback.from_user.id)
+    if not user:
+        await callback.answer()
+        return
+    type_id = int(callback.data.split(":")[1])
+    # перевіряємо, що цей вид справді належить керівнику працівника
+    checks = await db.get_my_checks(user["id"], user["manager_id"])
+    check = next((c for c in checks if c["type_id"] == type_id), None)
+    if not check:
+        await callback.answer("Цього виду вже немає", show_alert=True)
+        return
+    await state.set_state(SetDate.due_date)
+    await state.update_data(type_id=type_id, type_name=check["name"])
+    await callback.message.answer(f"До якої дати треба пройти «{check['name']}»?\n"
+                                  f"Формат: ДД.ММ.РРРР, наприклад 15.01.2027 (або /cancel)")
+    await callback.answer()
+
+
+@dp.message(SetDate.due_date, F.text)
+async def set_date_save(message: Message, state: FSMContext):
+    user = await get_employee_user(message.from_user.id)
+    if not user:
+        await state.clear()
+        return
+    due = parse_date(message.text)
+    if not due:
+        await message.answer("Не розпізнав дату. Формат ДД.ММ.РРРР, наприклад 15.01.2027:")
+        return
+    if due.year > today().year + 10:
+        await message.answer("Занадто далека дата, перевірте рік:")
+        return
+    data = await state.get_data()
+    await db.set_due_date(user["id"], data["type_id"], due)
+    await state.clear()
+    await message.answer(f"✅ «{data['type_name']}»: {status_line(due)}", reply_markup=employee_kb)
+    await show_my_checks(message, user)
 
 
 # ==================== запуск ====================
